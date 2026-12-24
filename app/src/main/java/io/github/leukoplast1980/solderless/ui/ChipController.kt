@@ -105,7 +105,9 @@ class ChipController(private val activity: Activity, private val vm: VmHost) {
     }
 
     fun refresh() {
-        val s = vm.snapshot()
+        // The reader's (read in the last 200 ms) while running; paused, the chip is idle and
+        // a read is quick, and shows a Step at once
+        val s = (if (vm.isUserPaused) null else vm.reader.recentSnapshot()) ?: vm.snapshot()
         runState.setTextIfChanged(runText(s))
         when (section) {
             Section.CORE -> core.refresh(s)

@@ -65,6 +65,11 @@ class RegistersSection(private val activity: Activity, private val vm: VmHost) {
     private var now = 0L
     /** The addresses the reader reads for this section (ChipReader.watch) */
     private var watching: IntArray? = null
+    /** What is shown and the addresses to read for it, for [shownFor]; worked out again
+     * when the search, the open peripherals or the register map change */
+    private var shownList = emptyList<Shown>()
+    private var shownAddrs = LongArray(0)
+    private var shownFor: RegisterMap? = null
 
     init {
         Thread({ vm.loadRegisterMap(); activity.runOnUiThread { if (list.isShown) refresh() } }, "registers").start()
@@ -75,6 +80,7 @@ class RegistersSection(private val activity: Activity, private val vm: VmHost) {
             override fun afterTextChanged(s: Editable?) {
                 query = s.toString().trim().uppercase(Locale.ROOT)
                 closedInSearch.clear()
+                shownFor = null
                 refresh()
             }
         })
@@ -103,18 +109,22 @@ class RegistersSection(private val activity: Activity, private val vm: VmHost) {
         }
         now = SystemClock.uptimeMillis()
 
-        // What to show: everything, or what the search finds, by name
-        if (sortedFor !== map) {
-            sorted = map.peripherals.sortedWith(compareBy(NATURAL) { it.name })
-            sortedFor = map
+        // What to show: everything, or what the search finds, by name; and one read for the
+        // clock enables and the open peripherals' registers
+        if (shownFor !== map) {
+            if (sortedFor !== map) {
+                sorted = map.peripherals.sortedWith(compareBy(NATURAL) { it.name })
+                sortedFor = map
+            }
+            shownList = sorted.mapNotNull { p -> match(p) }
+            val list = ArrayList<Long>()
+            map.peripherals.filter { it.enOffset >= 0 }.map { it.enOffset }.distinct().forEach { list.add(RegisterMap.RCC_BASE + it) }
+            for (s in shownList) if (s.open) for (r in s.regs) if (r.readable) list.add(s.p.address(r))
+            shownAddrs = list.toLongArray()
+            shownFor = map
         }
-        val shown = sorted.mapNotNull { p -> match(p) }
-
-        // One read for the clock enables and the open peripherals' registers
-        val enOffsets = map.peripherals.filter { it.enOffset >= 0 }.map { it.enOffset }.distinct()
-        val addrs = ArrayList<Long>()
-        enOffsets.forEach { addrs.add(RegisterMap.RCC_BASE + it) }
-        for (s in shown) if (s.open) for (r in s.regs) if (r.readable) addrs.add(s.p.address(r))
+        val shown = shownList
+        val addrs = shownAddrs
         val want = IntArray(addrs.size) { addrs[it].toInt() }
         // What the reader read for these addresses, if it is reading them; else read now (and
         // while paused: a Step's changes show at once)
@@ -207,6 +217,7 @@ class RegistersSection(private val activity: Activity, private val vm: VmHost) {
             if (!expanded.add(p.name)) expanded.remove(p.name)
             prefs.edit { putStringSet("expanded", HashSet(expanded)) }
         }
+        shownFor = null
         refresh()
     }
 

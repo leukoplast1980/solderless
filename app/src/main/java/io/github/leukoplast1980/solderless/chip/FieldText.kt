@@ -21,7 +21,16 @@ object FieldText {
     }
 
     /** A register's value as two groups of four hex digits: "ABFF F7AF" */
-    fun word(v: Long): String = "%04X %04X".format(Locale.ROOT, (v ushr 16) and 0xFFFF, v and 0xFFFF)
+    fun word(v: Long): String {
+        val c = CharArray(9)
+        for (i in 0 until 4) {
+            c[i] = HEX[((v ushr (28 - 4 * i)) and 15L).toInt()]
+            c[5 + i] = HEX[((v ushr (12 - 4 * i)) and 15L).toInt()]
+        }
+        c[4] = ' '
+        return String(c)        // "%04X %04X" of the two halves, without String.format (slow on Android)
+    }
+    private val HEX = "0123456789ABCDEF".toCharArray()
 
     /** The pin a GPIO field is about (MODER5 of GPIOA: PA5), or null */
     fun pin(p: Peripheral, f: Field): String? {

@@ -14,6 +14,7 @@ package io.github.leukoplast1980.solderless.vm
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ChipReader(private val handle: Long) {
@@ -56,6 +57,13 @@ class ChipReader(private val handle: Long) {
     @Volatile var words: Words? = null
         private set
 
+    /** The chip's state, read every fourth tick while [chipVisible], and when (uptime ms) */
+    private class Timed(val atMs: Long, val s: Snapshot)
+    @Volatile private var snap: Timed? = null
+
+    /** The chip's state if read in the last 200 ms, else null */
+    fun recentSnapshot(): Snapshot? = snap?.takeIf { SystemClock.uptimeMillis() - it.atMs < 200 }?.s
+
     @Volatile private var watched: IntArray? = null
     private val main = Handler(Looper.getMainLooper())
     private val changePending = AtomicBoolean(false)
@@ -72,6 +80,7 @@ class ChipReader(private val handle: Long) {
             var changed = false
             if (chip || tick % 4 == 0) changed = readWrites()
             if (chip) changed = readWords() || changed
+            if (chip && tick % 4 == 0) snap = Timed(SystemClock.uptimeMillis(), Snapshot(NativeVm.snapshot(handle)))
             if ((scopeVisible && tick % 2 == 0) || (scopeTracing && tick % 8 == 0)) readScope()
             if (changed && chip && changePending.compareAndSet(false, true)) main.post(notify)
             handler.postDelayed(this, TICK_MS)
