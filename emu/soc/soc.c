@@ -305,9 +305,8 @@ void soc_clock_gates_changed(struct sl_soc *s) { update_clock_gates(s); }
 /* Which model handles a peripheral. Worked out on its first access, so a
  * driver polling a status register no longer searches the tables of every
  * kind of peripheral at every read. */
-static int periph_kind(struct sl_soc *s, int pi)
+static int __attribute__((noinline)) periph_kind_first(struct sl_soc *s, int pi)
 {
-    if (s->pkind[pi]) return s->pkind[pi];
     int k = PK_PLAIN, x;
     if (pi == s->pi_rcc) k = PK_RCC;
     else if (pi == s->pi_pwr) k = PK_PWR;
@@ -323,6 +322,13 @@ static int periph_kind(struct sl_soc *s, int pi)
     else if (pi == s->pi_dbgmcu) k = PK_DBGMCU;
     s->pkind[pi] = (uint8_t)k;
     return k;
+}
+
+/* Worked out at the first access, then kept */
+static inline int periph_kind(struct sl_soc *s, int pi)
+{
+    int k = s->pkind[pi];
+    return k ? k : periph_kind_first(s, pi);
 }
 
 int soc_periph_kind(struct sl_soc *s, int pi) { return pi < 0 || pi >= s->np ? PK_UNKNOWN : periph_kind(s, pi); }
