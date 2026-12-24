@@ -63,6 +63,8 @@ class RegistersSection(private val activity: Activity, private val vm: VmHost) {
     /** The values before the last Step: while paused, what it changed stays highlighted */
     private var stepBaseline: Map<Long, Long>? = null
     private var now = 0L
+    /** The addresses the reader reads for this section (ChipReader.watch) */
+    private var watching: IntArray? = null
 
     init {
         Thread({ vm.loadRegisterMap(); activity.runOnUiThread { if (list.isShown) refresh() } }, "registers").start()
@@ -83,6 +85,9 @@ class RegistersSection(private val activity: Activity, private val vm: VmHost) {
         find.setText(text)
         find.setSelection(text.length)
     }
+
+    /** The section is hidden: the reader can stop reading its registers */
+    fun hidden() { watching = null; vm.reader.watch(null) }
 
     fun pauseChanged() { stepBaseline = null }
     fun stepping() { stepBaseline = HashMap(values) }
@@ -110,7 +115,12 @@ class RegistersSection(private val activity: Activity, private val vm: VmHost) {
         val addrs = ArrayList<Long>()
         enOffsets.forEach { addrs.add(RegisterMap.RCC_BASE + it) }
         for (s in shown) if (s.open) for (r in s.regs) if (r.readable) addrs.add(s.p.address(r))
-        val read = vm.peekWords(IntArray(addrs.size) { addrs[it].toInt() })
+        val want = IntArray(addrs.size) { addrs[it].toInt() }
+        // What the reader read for these addresses, if it is reading them; else read now (and
+        // while paused: a Step's changes show at once)
+        val w = vm.reader.words
+        val read = if (w != null && !vm.isUserPaused && w.addrs.contentEquals(want)) w.values else vm.peekWords(want)
+        if (watching?.contentEquals(want) != true) { watching = want; vm.reader.watch(want) }
         val fresh = HashMap<Long, Long>(addrs.size * 2)
         for (i in addrs.indices) fresh[addrs[i]] = read[i].toLong() and 0xFFFFFFFFL
         noteChanges(map, fresh)

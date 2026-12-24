@@ -114,6 +114,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** The reader saw the access log or a shown register change */
+    private val chipChange: () -> Unit = {
+        if (screen == Screen.CHIP) {
+            vm.pollAccessLog()
+            chipCtl.refreshLive()
+        }
+    }
+
     private val registerRefresh = object : Runnable {
         override fun run() {
             vm.pollAccessLog()
@@ -177,6 +185,7 @@ class MainActivity : AppCompatActivity() {
         boardCtl = BoardController(this, vm) { file -> openInEditor(file) }
         scopeCtl = ScopeController(this, vm)
         chipCtl.onPausedChanged = { console.markDictionaryStale() }
+        vm.reader.onChipChange = chipChange
         ExtraKeys(findViewById<LinearLayout>(R.id.extraKeys)) { activeInput() }
 
         tabs = findViewById(R.id.tabs)
@@ -288,6 +297,7 @@ class MainActivity : AppCompatActivity() {
         replPane.visibility = if (screen == Screen.CHIP || screen == Screen.BOARD || screen == Screen.SCOPE) View.GONE else View.VISIBLE
         scopePane.visibility = if (screen == Screen.SCOPE) View.VISIBLE else View.GONE
         chipPane.visibility = if (screen == Screen.CHIP) View.VISIBLE else View.GONE
+        vm.reader.chipVisible = screen == Screen.CHIP
         boardPane.visibility = if (screen == Screen.BOARD) View.VISIBLE else View.GONE
 
         if (!wide) {
@@ -577,6 +587,11 @@ class MainActivity : AppCompatActivity() {
         sessionStore.saveConsole(console.savedText())
         Thread { vm.saveFlash() }.start()
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        if (vm.reader.onChipChange === chipChange) vm.reader.onChipChange = null
+        super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

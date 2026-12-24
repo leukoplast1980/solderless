@@ -17,6 +17,8 @@ class AccessLog {
     ) : Entry() {
         /** Made from the Registers view, not by the firmware */
         val debug: Boolean get() = pc == DEBUG
+        /** Goes up whenever another write is counted into this one */
+        var folds = 0L
     }
 
     class Message(override val timeNs: Long, val text: String) : Entry()
@@ -64,6 +66,7 @@ class AccessLog {
                 e.changed = e.changed or w.changed or (e.after xor w.before)
                 e.after = w.after
                 e.count += w.count
+                e.folds++
                 if (k > 1) { entries.removeAt(i); entries.addLast(e) }
                 return
             }

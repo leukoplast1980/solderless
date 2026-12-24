@@ -91,7 +91,17 @@ class ChipController(private val activity: Activity, private val vm: VmHost) {
         pinsView.visibility = if (s == Section.PINS) View.VISIBLE else View.GONE
         clocksView.visibility = if (s == Section.CLOCKS) View.VISIBLE else View.GONE
         copyButton.visibility = if (s == Section.CORE) View.VISIBLE else View.GONE
+        if (s != Section.REGISTERS) registers.hidden()
         refresh()
+    }
+
+    /** What the reader saw change (ChipReader.onChipChange): only the sections that show it */
+    fun refreshLive() {
+        when (section) {
+            Section.REGISTERS -> registers.refresh()
+            Section.LOG -> log.refresh()
+            else -> {}
+        }
     }
 
     fun refresh() {
