@@ -102,7 +102,7 @@ void usart_reset(struct sl_soc *s, int idx)
     memset(u, 0, sizeof *u);
     u->periph = periph; u->lp = lp; u->irq = irq;
     u->isr = ISR_TC;
-    s->ev[EV_USART_TX0 + idx] = SL_NEVER;
+    soc_unsched(s, EV_USART_TX0 + idx);
     if (irq >= 0) cm_set_irq(&s->cpu, irq, 0);
 }
 
@@ -362,7 +362,7 @@ void usart_write(struct sl_soc *s, int idx, uint32_t off, uint32_t v, uint32_t m
         if ((old & CR1_UE) && !(u->cr1 & CR1_UE)) {          /* disabled: abort transfers */
             u->shifting = 0;
             u->tdr_full = 0;
-            s->ev[EV_USART_TX0 + idx] = SL_NEVER;
+            soc_unsched(s, EV_USART_TX0 + idx);
             u->isr = ISR_TC;
         }
         break;

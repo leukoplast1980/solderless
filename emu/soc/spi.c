@@ -106,20 +106,36 @@ void spi_reset(struct sl_soc *s, int i)
     c->flags = 0;
     c->modf_seen = c->ovr_dr_read = 0;
     c->mosi_level = 0;
-    s->ev[EV_SPI0 + i] = SL_NEVER;
+    soc_unsched(s, EV_SPI0 + i);
     update_irq(s, i);
 }
 
-/* The pin a signal of this SPI is on: a pin in its alternate function */
-static int find_pin(struct sl_soc *s, int i, const char *sig)
+enum { SCK, MOSI, MISO, NSS };
+
+/* The pin a signal of this SPI is on: a pin in its alternate function. Looked
+ * up again only when the pin setup may have changed (pinmux_gen). */
+static void pins_update(struct sl_soc *s, int i)
 {
+    static const char *const names[4] = { "SCK", "MOSI", "MISO", "NSS" };
     struct sl_spi *c = &s->spi[i];
+    if (c->pins_valid && c->pins_gen == s->pinmux_gen) return;
+    for (int j = 0; j < 4; j++) c->pin[j] = -1;
+    memset(c->mosi_pins, 0, sizeof c->mosi_pins);
     for (int k = 0; k < sl_g431_naf; k++) {
         const struct sl_af_info *e = &sl_g431_af[k];
-        if (e->periph != c->pi || strcmp(e->signal, sig)) continue;
-        if (gpio_pin_af(s, e->port, e->pin) == e->af) return e->port * 16 + e->pin;
+        if (e->periph != c->pi || gpio_pin_af(s, e->port, e->pin) != e->af) continue;
+        for (int j = 0; j < 4; j++)
+            if (c->pin[j] < 0 && !strcmp(e->signal, names[j])) c->pin[j] = e->port * 16 + e->pin;
+        if (!strcmp(e->signal, "MOSI") || !strcmp(e->signal, "I2S_SD")) c->mosi_pins[e->port] |= (uint16_t)(1u << e->pin);
     }
-    return -1;
+    c->pins_gen = s->pinmux_gen;
+    c->pins_valid = 1;
+}
+
+static int find_pin(struct sl_soc *s, int i, int sig)
+{
+    pins_update(s, i);
+    return s->spi[i].pin[sig];
 }
 
 /* What the master sees on its NSS input: SSI with SSM, else the NSS pin */
@@ -128,7 +144,7 @@ static int nss_input(struct sl_soc *s, int i)
     uint32_t cr1 = regs(s, i)[CR1 / 4], cr2 = regs(s, i)[CR2 / 4];
     if (cr1 & CR1_SSM) return (cr1 & CR1_SSI) != 0;
     if (cr2 & CR2_SSOE) return 1;           /* NSS is an output: no mode fault */
-    int pin = find_pin(s, i, "NSS");
+    int pin = find_pin(s, i, NSS);
     if (pin < 0) return 0;                  /* nothing drives the NSS input */
     return board_pin_level(s, pin >> 4, pin & 15);
 }
@@ -142,14 +158,14 @@ static int mode_fault(struct sl_soc *s, int i)
     c->flags |= SR_MODF;
     r[CR1 / 4] &= ~(CR1_SPE | CR1_MSTR);
     c->busy = 0;
-    s->ev[EV_SPI0 + i] = SL_NEVER;
+    soc_unsched(s, EV_SPI0 + i);
     if (r[CR1 / 4] & CR1_SSM)
         soc_log(s, LOG_SPI_MODF, "%s: mode fault (MODF): SSM is set but SSI is 0, so the master sees its NSS low and stops. "
                 "Set SSI too (CR1 bit 8) when a GPIO is the chip select", c->name);
     else
         soc_log(s, LOG_SPI_MODF, "%s: mode fault (MODF): NSS reads low, so the master stops (SPE and MSTR cleared). "
                 "With a GPIO as chip select, set SSM and SSI in CR1; or let the SPI drive NSS with SSOE", c->name);
-    board_af_outputs_changed(s);
+    board_periph_outputs_changed(s, c->pi);
     return 1;
 }
 
@@ -189,7 +205,7 @@ void spi_event(struct sl_soc *s, int i)
     uint32_t *r = regs(s, i);
     if (!c->busy) return;
     c->busy = 0;
-    int sck = find_pin(s, i, "SCK"), mosi = find_pin(s, i, "MOSI"), miso = find_pin(s, i, "MISO");
+    int sck = find_pin(s, i, SCK), mosi = find_pin(s, i, MOSI), miso = find_pin(s, i, MISO);
     uint32_t rx = 0;
     if (sck < 0 || mosi < 0) {
         soc_log(s, LOG_SPI_PINS, "%s: a frame went out, but no pin is its %s: set the pin's MODER to alternate function "
@@ -200,7 +216,12 @@ void spi_event(struct sl_soc *s, int i)
         rx = bus_spi_frame(s, sck, mosi, miso, c->cur, c->cur_bits, mode, lsb, c->hz, c->name);
     }
     int last = last_bit(c->cur, c->cur_bits, (r[CR1 / 4] & CR1_LSBFIRST) != 0);
-    if (last != c->mosi_level) { c->mosi_level = last; board_af_outputs_changed(s); }
+    if (last != c->mosi_level) {            /* only the pins MOSI is on change */
+        c->mosi_level = last;
+        pins_update(s, i);
+        for (int port = 0; port < SL_NUM_PORTS; port++)
+            if (c->mosi_pins[port]) board_port_changed(s, port, c->mosi_pins[port]);
+    }
     int n = c->cur_bits > 8 ? 2 : 1;
     if (c->rxn + n > 4) {
         c->flags |= SR_OVR;
@@ -257,7 +278,7 @@ void spi_write(struct sl_soc *s, int i, uint32_t off, uint32_t v, uint32_t mask)
         uint32_t was = r[CR1 / 4];
         r[CR1 / 4] = (was & ~wm) | (v & wm);
         if (c->modf_seen) { c->flags &= ~SR_MODF; c->modf_seen = 0; }
-        if ((r[CR1 / 4] ^ was) & (CR1_SPE | CR1_MSTR | CR1_CPOL)) board_af_outputs_changed(s);
+        if ((r[CR1 / 4] ^ was) & (CR1_SPE | CR1_MSTR | CR1_CPOL)) board_periph_outputs_changed(s, c->pi);
         if ((r[CR1 / 4] & CR1_SPE) && !(was & CR1_SPE)) mode_fault(s, i);
         kick(s, i);
         break;
@@ -266,7 +287,7 @@ void spi_write(struct sl_soc *s, int i, uint32_t off, uint32_t v, uint32_t mask)
         uint32_t was = r[CR2 / 4];
         uint32_t w = (was & ~wm) | (v & wm);
         r[CR2 / 4] = w;
-        if ((w ^ was) & CR2_SSOE) board_af_outputs_changed(s);
+        if ((w ^ was) & CR2_SSOE) board_periph_outputs_changed(s, c->pi);
         break;
     }
     case DR: {
@@ -293,20 +314,21 @@ int spi_pin_out(struct sl_soc *s, int pi, const char *sig, int *level)
 {
     int i = spi_index_of_periph(s, pi);
     if (i < 0) return 0;
-    /* SPI2 and SPI3 list their pins under the I2S names too */
-    if (!strcmp(sig, "I2S_CK")) sig = "SCK";
-    else if (!strcmp(sig, "I2S_SD")) sig = "MOSI";
-    else if (!strcmp(sig, "I2S_WS")) sig = "NSS";
+    /* SPI2 and SPI3 list their pins under the I2S names too: I2S_CK, I2S_SD, I2S_WS */
+    const char *n = sig[0] == 'I' && sig[1] == '2' && sig[2] == 'S' && sig[3] == '_' ? sig + 4 : 0;
+    int which = !strcmp(sig, "SCK") || (n && !strcmp(n, "CK")) ? SCK
+              : !strcmp(sig, "MOSI") || (n && !strcmp(n, "SD")) ? MOSI
+              : !strcmp(sig, "NSS") || (n && !strcmp(n, "WS")) ? NSS : MISO;
+    if (which == MISO) return 0;            /* an input (I2S_MCK is not emulated) */
     uint32_t cr1 = regs(s, i)[CR1 / 4], cr2 = regs(s, i)[CR2 / 4];
     if (!(cr1 & CR1_MSTR)) return 0;
-    if (!strcmp(sig, "NSS")) {
+    if (which == NSS) {
         if (!(cr2 & CR2_SSOE)) return 0;
         *level = !(cr1 & CR1_SPE);          /* low while the SPI is on */
         return 1;
     }
     if (!(cr1 & CR1_SPE)) return 0;
-    if (!strcmp(sig, "SCK")) { *level = (cr1 & CR1_CPOL) != 0; return 1; }
-    if (!strcmp(sig, "MOSI")) { *level = s->spi[i].mosi_level; return 1; }
-    return 0;
+    *level = which == SCK ? (cr1 & CR1_CPOL) != 0 : s->spi[i].mosi_level;
+    return 1;
 }
 

@@ -414,13 +414,9 @@ static uint8_t spi_model_byte(struct sl_soc *s, struct sl_dev *d, uint8_t b, int
     return out;
 }
 
-/* SCK edge the part samples on (all parts here: rising, modes 0 and 3) */
-static void spi_rise(struct sl_soc *s, struct sl_dev *d, int mosi)
+/* A whole byte came in on DI */
+static void __attribute__((noinline)) spi_byte_in(struct sl_soc *s, struct sl_dev *d)
 {
-    d->spi_started = 1;
-    if (d->spi_bits == 0) d->spi_t0 = soc_now_ps(s);
-    d->spi_in = (uint8_t)(d->spi_in << 1 | (mosi & 1));
-    if (++d->spi_bits < 8) return;
     d->spi_bits = 0;
     if (!s->spi_hw_frame)                   /* bit-banged: the scope sees this byte from here */
         log_event(s, SL_BUS_SPI_BYTE, (d->out_drive ? SL_BUS_DRIVEN : 0) | spi_dc_flag(s, d), d->spi_in, d->out_drive ? d->spi_out : 0xFF, d->part, d->spi_t0, soc_now_ps(s),
@@ -429,8 +425,17 @@ static void spi_rise(struct sl_soc *s, struct sl_dev *d, int mosi)
     d->have_next = 1;
 }
 
+/* SCK edge the part samples on (all parts here: rising, modes 0 and 3) */
+static inline void spi_rise(struct sl_soc *s, struct sl_dev *d, int mosi)
+{
+    d->spi_started = 1;
+    if (d->spi_bits == 0) d->spi_t0 = soc_now_ps(s);
+    d->spi_in = (uint8_t)(d->spi_in << 1 | (mosi & 1));
+    if (++d->spi_bits >= 8) spi_byte_in(s, d);
+}
+
 /* The other edge: DO moves on to the next bit */
-static void spi_fall(struct sl_dev *d)
+static inline void spi_fall(struct sl_dev *d)
 {
     if (!d->spi_started) return;            /* mode 3: the first falling edge comes before any bit */
     if (d->have_next) {
@@ -448,12 +453,14 @@ uint32_t bus_spi_frame(struct sl_soc *s, int sck, int mosi, int miso, uint32_t v
                        uint32_t hz, const char *who)
 {
     struct sl_dev *sel[SL_MAX_DEV];
+    int over[SL_MAX_DEV];                   /* clocked too fast for the part: it misreads bits */
     int nsel = 0;
     for (int i = 0; i < B->ndev; i++) {
         struct sl_dev *d = &B->dev[i];
         if (!spi_on(d, sck, mosi) || !d->cs_low) continue;
-        sel[nsel++] = d;
         uint32_t max = dev_max_hz(d->kind);
+        over[nsel] = hz > max + max / 8;
+        sel[nsel++] = d;
         if (hz > max + max / 8)
             soc_log(s, LOG_SPI_SPEED, "%s clocks SCK at %.3g MHz; the %s handles up to %u MHz, so it misreads bits. "
                     "Raise BR in CR1 (SCK is PCLK / 2, 4, 8 ... 256)", who, hz / 1e6, dev_name(d->kind), max / 1000000u);
@@ -470,8 +477,30 @@ uint32_t bus_spi_frame(struct sl_soc *s, int sck, int mosi, int miso, uint32_t v
 
     int skew = mode == 1 || mode == 2;
     uint32_t rx = 0;
-    int clash = 0, driven = 0;
-    for (int b = 0; b < bits; b++) {
+    int clash = 0, driven = 0, nbits = bits;   /* nbits: bits left for the general loop */
+    if (nsel == 1 && !over[0] && !skew && bits == 8 && sel[0]->spi_bits == 0 && !sel[0]->have_next) {
+        /* The usual case, a whole byte to one part: the same steps as the
+         * loop below, bit by bit, without the general cases */
+        struct sl_dev *d = sel[0];
+        int drive = d->out_drive;
+        d->spi_started = 1;
+        d->spi_t0 = soc_now_ps(s);
+        for (int b = 0; b < 8; b++) {
+            int pos = lsb ? b : 7 - b;
+            int r = drive ? d->miso_level : miso >= 0 ? board_pin_level(s, miso >> 4, miso & 15) : 0;
+            rx |= (uint32_t)r << pos;
+            d->spi_in = (uint8_t)(d->spi_in << 1 | ((v >> pos) & 1u));
+            if (b < 7) {                    /* SCK falls: DO moves on */
+                if (d->out_pos < 7) d->out_pos++;
+                d->miso_level = (d->spi_out >> (7 - d->out_pos)) & 1;
+            }
+        }
+        spi_byte_in(s, d);                  /* the eighth rising edge */
+        spi_fall(d);                        /* and the last falling edge: the reply byte */
+        driven = drive;
+        nbits = 0;
+    }
+    for (int b = 0; b < nbits; b++) {
         int pos = lsb ? b : bits - 1 - b;
         int bit = (int)((v >> pos) & 1u);
         if (skew) {                         /* the part samples while the master changes MOSI: the next bit */
@@ -484,7 +513,7 @@ uint32_t bus_spi_frame(struct sl_soc *s, int sck, int mosi, int miso, uint32_t v
         for (int k = 0; k < nsel; k++) {
             struct sl_dev *d = sel[k];
             int x = bit;
-            if (hz > dev_max_hz(d->kind) + dev_max_hz(d->kind) / 8) {
+            if (over[k]) {
                 B->rng = B->rng * 6364136223846793005ull + 1442695040888963407ull;
                 if ((B->rng >> 61) == 0) x ^= 1;   /* one bit in eight misread */
             }

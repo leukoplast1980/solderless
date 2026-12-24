@@ -104,6 +104,7 @@ void gpio_write(struct sl_soc *s, int port, uint32_t off, uint32_t v, uint32_t m
     r[off / 4] = (r[off / 4] & ~wm) | (v & wm);
     uint32_t diff = was ^ r[off / 4], pins = 0;
     if (!diff) return;
+    if (off == MODER || off == OTYPER || off == AFRL || off == AFRH) s->pinmux_gen++;
     /* Which pins' configuration changed: 1, 2 or 4 bits per pin */
     for (int p = 0; p < 16; p++) {
         uint32_t m = off == OTYPER ? 1u << p

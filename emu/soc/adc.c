@@ -21,6 +21,7 @@
  */
 #include "soc.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #define ISR   0x00u
@@ -108,7 +109,6 @@ static uint64_t conv_ps(struct sl_soc *s, struct sl_adc *a, int ch)
 static int channel_mv(struct sl_soc *s, struct sl_adc *a, int ch)
 {
     uint32_t common = s->regs[s->pi_adc_common][CCR_COMMON / 4];
-    char want[8];
     if (a->idx == 0 && ch == 16) {                        /* temperature sensor at 25 degrees C */
         if (!((common >> 23) & 1u)) return 0;
         int cal1 = 0x0410, cal2 = 0x056C;                  /* at 30 and 130 C, VDDA = 3.0 V */
@@ -117,20 +117,14 @@ static int channel_mv(struct sl_soc *s, struct sl_adc *a, int ch)
     }
     if (a->idx == 0 && ch == 18) return ((common >> 22) & 1u) ? 0x05F8 * 3000 / 4095 : 0;   /* VREFINT */
     if (a->idx == 0 && ch == 17) return ((common >> 24) & 1u) ? 3300 / 3 : 0;               /* VBAT/3 */
-    want[0] = 'I'; want[1] = 'N';
-    if (ch >= 10) { want[2] = (char)('0' + ch / 10); want[3] = (char)('0' + ch % 10); want[4] = 0; }
-    else { want[2] = (char)('0' + ch); want[3] = 0; }
-    for (int i = 0; i < sl_g431_nanalog; i++) {
-        const struct sl_analog_info *e = &sl_g431_analog[i];
-        if (strcmp(e->periph, a->name) || strcmp(e->signal, want)) continue;
-        uint32_t mode = (s->regs[s->pi_gpio[e->port]][0] >> (2 * e->pin)) & 3u;
-        if (mode != 3u)
-            soc_log(s, LOG_ADC_PIN, "%s channel %d reads P%c%d, which is not in analog mode (GPIO%c_MODER): "
-                    "the digital input stage disturbs the reading", a->name, ch, 'A' + e->port, e->pin, 'A' + e->port);
-        int mv = board_pin_mv(s, e->port, e->pin);
-        return mv < 0 ? 0 : mv;
-    }
-    return 0;
+    if (ch < 0 || ch > 18 || a->ch_port[ch] < 0) return 0;
+    int port = a->ch_port[ch], pin = a->ch_pin[ch];
+    uint32_t mode = (s->regs[s->pi_gpio[port]][0] >> (2 * pin)) & 3u;
+    if (mode != 3u)
+        soc_log(s, LOG_ADC_PIN, "%s channel %d reads P%c%d, which is not in analog mode (GPIO%c_MODER): "
+                "the digital input stage disturbs the reading", a->name, ch, 'A' + port, pin, 'A' + port);
+    int mv = board_pin_mv(s, port, pin);
+    return mv < 0 ? 0 : mv;
 }
 
 static uint32_t convert(struct sl_soc *s, struct sl_adc *a, int ch)
@@ -359,5 +353,18 @@ void adc_init(struct sl_soc *s)
         a->pi = -1;
         for (int p = 0; p < s->np; p++) if (!strcmp(sl_g431_periph[p].name, names[i])) a->pi = p;
         a->reg_on_at = SL_NEVER;
+        /* The pin of each channel: the first "IN<ch>" of this ADC in the table */
+        for (int ch = 0; ch < 19; ch++) {
+            char want[8];
+            snprintf(want, sizeof want, "IN%d", ch);
+            a->ch_port[ch] = a->ch_pin[ch] = -1;
+            for (int k = 0; k < sl_g431_nanalog; k++) {
+                const struct sl_analog_info *e = &sl_g431_analog[k];
+                if (strcmp(e->periph, names[i]) || strcmp(e->signal, want)) continue;
+                a->ch_port[ch] = (int8_t)e->port;
+                a->ch_pin[ch] = (int8_t)e->pin;
+                break;
+            }
+        }
     }
 }

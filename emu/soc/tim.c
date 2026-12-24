@@ -207,7 +207,7 @@ static void advance(struct sl_soc *s, struct sl_tim *t)
                 t->pos0 = 0;
                 t->t0 = at;
                 load_shadows(s, t);
-                board_af_outputs_changed(s);
+                board_periph_outputs_changed(s, t->pi);
                 break;
             }
             uint32_t pend_arr = r[ARR / 4] & mask_bits(t), pend_psc = r[PSC / 4] & 0xFFFFu;
@@ -221,7 +221,7 @@ static void advance(struct sl_soc *s, struct sl_tim *t)
                 t->t_seen = at;
                 load_shadows(s, t);
                 t->tick = tick_ps(s, t);
-                board_af_outputs_changed(s);
+                board_periph_outputs_changed(s, t->pi);
                 continue;
             }
         }
@@ -329,7 +329,7 @@ static void generate_update(struct sl_soc *s, struct sl_tim *t)
         t->pos0 = cnt_to_pos(s, t, start_cnt, 0);
     }
     if (!(r[CR1 / 4] & URS)) r[SR / 4] |= 1u;
-    board_af_outputs_changed(s);
+    board_periph_outputs_changed(s, t->pi);
 }
 
 uint32_t tim_read(struct sl_soc *s, int idx, uint32_t off, int effects)
@@ -367,7 +367,7 @@ void tim_write(struct sl_soc *s, int idx, uint32_t off, uint32_t v, uint32_t mas
         r[CR1 / 4] = (was & ~wm) | (v & wm);
         if (!(was & CEN) && (r[CR1 / 4] & CEN)) start(s, t);
         else if ((was & CEN) && !(r[CR1 / 4] & CEN)) stop(s, t);
-        board_af_outputs_changed(s);
+        board_periph_outputs_changed(s, t->pi);
         break;
     }
     case CNT:
@@ -386,7 +386,7 @@ void tim_write(struct sl_soc *s, int idx, uint32_t off, uint32_t v, uint32_t mas
             uint32_t cnt = cnt_now(s, t);
             t->arr = r[ARR / 4] & mask_bits(t);
             if (t->running) { t->t0 = t->t_seen = soc_now_ps(s); t->pos0 = cnt_to_pos(s, t, cnt, 0); }
-            board_af_outputs_changed(s);
+            board_periph_outputs_changed(s, t->pi);
         }
         break;
     default:
@@ -395,7 +395,7 @@ void tim_write(struct sl_soc *s, int idx, uint32_t off, uint32_t v, uint32_t mas
             r[off / 4] = (r[off / 4] & ~wm) | (v & wm);
             if (!oc_preload(s, t, ch) || !cc_is_output(s, t, ch)) {
                 t->ccr[ch] = r[off / 4] & mask_bits(t);
-                board_af_outputs_changed(s);
+                board_periph_outputs_changed(s, t->pi);
             }
             break;
         }
@@ -410,7 +410,7 @@ void tim_write(struct sl_soc *s, int idx, uint32_t off, uint32_t v, uint32_t mas
         }
         r[off / 4] = (r[off / 4] & ~wm) | (v & wm);
         if (off == BDTR && ((r[BDTR / 4] >> 15) & 1u)) t->moe_warned = 0;
-        if (off == CCMR1 || off == CCMR2 || off == CCER || off == BDTR) board_af_outputs_changed(s);
+        if (off == CCMR1 || off == CCMR2 || off == CCER || off == BDTR) board_periph_outputs_changed(s, t->pi);
         break;
     }
     update_irqs(s, t);
@@ -562,7 +562,7 @@ void tim_clocks_changed(struct sl_soc *s)
         t->tick = tick_ps(s, t);
         schedule(s, t);
     }
-    board_af_outputs_changed(s);
+    board_af_outputs_changed(s);           /* the clocks of every peripheral may have changed */
 }
 
 void tim_reset(struct sl_soc *s, int idx)

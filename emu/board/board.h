@@ -101,6 +101,11 @@ struct sl_board {
     uint32_t bus_head, bus_tail;
     sl_bus_event bus_lost;              /* bytes the reader was too slow for: one SL_BUS_LOST covering them */
     uint32_t i2c_hz[SL_PIN_SLOTS];      /* by SCL pin: the clock of the on-chip I2C on it */
+    /* The pins in alternate-function mode routed to each peripheral, per
+     * port; worked out at pinmux_gen af_gen, if af_valid */
+    uint16_t af_pins[96][SL_PIN_SLOTS / 16];
+    uint32_t af_gen;
+    int af_valid;
 };
 
 void board_trace_pins(struct sl_soc *s, const int *slots, int n);
@@ -122,6 +127,7 @@ void board_read(struct sl_soc *s, sl_board_state *out);
 /* Re-resolves pins after the chip changed what it drives. */
 void board_port_changed(struct sl_soc *s, int port, uint32_t pins);
 void board_af_outputs_changed(struct sl_soc *s);   /* a peripheral output (timer, DAC) changed */
+void board_periph_outputs_changed(struct sl_soc *s, int pi);   /* the outputs of this peripheral changed */
 
 /* Level and voltage as the chip's input stage and ADC see them. */
 int board_pin_level(struct sl_soc *s, int port, int pin);
