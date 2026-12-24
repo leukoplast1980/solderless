@@ -57,6 +57,23 @@ class ChipReader(private val handle: Long) {
     @Volatile var words: Words? = null
         private set
 
+    /** The board is shown (the Board tab, or parts pinned over the other tabs): its state is
+     * read every tick, and [onBoardChange] runs on the UI thread when it changed */
+    @Volatile var boardVisible = false
+    @Volatile var onBoardChange: (() -> Unit)? = null
+    private class TimedBoard(val atMs: Long, val raw: IntArray)
+    @Volatile private var boardRead: TimedBoard? = null
+    private val boardPending = AtomicBoolean(false)
+    private val boardNotify = Runnable { boardPending.set(false); onBoardChange?.invoke() }
+
+    /** Copies the board state into [into] if it was read in the last 100 ms; false if not */
+    fun recentBoard(into: BoardState): Boolean {
+        val b = boardRead ?: return false
+        if (SystemClock.uptimeMillis() - b.atMs >= 100) return false
+        System.arraycopy(b.raw, 0, into.raw, 0, BoardState.SIZE)
+        return true
+    }
+
     /** The chip's state, read every fourth tick while [chipVisible], and when (uptime ms) */
     private class Timed(val atMs: Long, val s: Snapshot)
     @Volatile private var snap: Timed? = null
@@ -82,6 +99,7 @@ class ChipReader(private val handle: Long) {
             if (chip) changed = readWords() || changed
             if (chip && tick % 4 == 0) snap = Timed(SystemClock.uptimeMillis(), Snapshot(NativeVm.snapshot(handle)))
             if ((scopeVisible && tick % 2 == 0) || (scopeTracing && tick % 8 == 0)) readScope()
+            if (boardVisible && readBoard() && boardPending.compareAndSet(false, true)) main.post(boardNotify)
             if (changed && chip && changePending.compareAndSet(false, true)) main.post(notify)
             handler.postDelayed(this, TICK_MS)
         }
@@ -107,6 +125,17 @@ class ChipReader(private val handle: Long) {
         val copy = accessBuf.copyOf(1 + 12 * maxOf(n, 0))
         synchronized(writes) { writes += Writes(accessBuf[0], maxOf(n, 0), copy) }
         return true
+    }
+
+    /** True if the board state changed (its time aside) */
+    private fun readBoard(): Boolean {
+        val raw = IntArray(BoardState.SIZE)
+        NativeVm.boardRead(handle, raw)
+        val last = boardRead
+        boardRead = TimedBoard(SystemClock.uptimeMillis(), raw)
+        if (last == null) return true
+        for (i in 0 until BoardState.SIZE - 2) if (raw[i] != last.raw[i]) return true
+        return false
     }
 
     private fun readWords(): Boolean {

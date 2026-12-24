@@ -114,6 +114,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** The reader saw the board change */
+    private val boardChange: () -> Unit = {
+        if (started) boardCtl.refresh(screen == Screen.BOARD, screen != Screen.BOARD, bottomBars(), devices = false)
+    }
+
     /** The reader saw the access log or a shown register change */
     private val chipChange: () -> Unit = {
         if (screen == Screen.CHIP) {
@@ -186,6 +191,7 @@ class MainActivity : AppCompatActivity() {
         scopeCtl = ScopeController(this, vm)
         chipCtl.onPausedChanged = { console.markDictionaryStale() }
         vm.reader.onChipChange = chipChange
+        vm.reader.onBoardChange = boardChange
         ExtraKeys(findViewById<LinearLayout>(R.id.extraKeys)) { activeInput() }
 
         tabs = findViewById(R.id.tabs)
@@ -591,6 +597,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         if (vm.reader.onChipChange === chipChange) vm.reader.onChipChange = null
+        if (vm.reader.onBoardChange === boardChange) vm.reader.onBoardChange = null
         super.onDestroy()
     }
 

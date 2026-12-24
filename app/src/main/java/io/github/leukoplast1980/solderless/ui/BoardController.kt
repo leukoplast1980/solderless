@@ -155,15 +155,19 @@ class BoardController(
     /** [bottomInset]: the height of the bar along the bottom of the shown tab (the
      * Console's input line, the Editor's buttons), which the card and the pot's
      * slider stay above. */
-    fun refresh(boardVisible: Boolean, overlayAllowed: Boolean, bottomInset: Int = 0) {
+    /** [devices]: read the parts' displays and readings too (the timer does; a refresh for a
+     * board change the reader saw does not) */
+    fun refresh(boardVisible: Boolean, overlayAllowed: Boolean, bottomInset: Int = 0, devices: Boolean = true) {
         val anyPinned = vm.board.parts.any { it.pinnedOverTabs }
         pinned.visibility = if (!boardVisible && overlayAllowed && anyPinned) View.VISIBLE else View.GONE
         this.bottomInset = bottomInset
         showPotStrip()
         if (view.board !== vm.board) { view.board = vm.board; rebuildPinned() }
+        vm.reader.boardVisible = boardVisible || pinned.visibility == View.VISIBLE
         if (!boardVisible && pinned.visibility != View.VISIBLE) return
-        vm.readBoard(state)
-        readDevices(boardVisible)
+        // The reader's (read in the last 100 ms), else read now
+        if (!vm.reader.recentBoard(state)) vm.readBoard(state)
+        if (devices) readDevices(boardVisible)
         if (boardVisible) {
             view.state = state
             if (stateChanged() || devicesChanged || !drawnVisible) view.invalidate()
