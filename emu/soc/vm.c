@@ -57,6 +57,8 @@ static uint32_t ring_count(struct ring *r)
          - atomic_load_explicit(&r->tail, memory_order_acquire);
 }
 
+#define IN_MAX 64
+
 struct vm_request {
     void (*fn)(sl_vm *vm, void *arg);
     void *arg;
@@ -95,6 +97,12 @@ struct sl_vm {
     _Atomic int input_new;
     struct vm_request *request;
     uint64_t request_seq, request_done_seq;
+
+    /* Board inputs from sl_board_input_async, oldest first (in_lock), for
+     * the VM thread to apply between batches */
+    pthread_mutex_t in_lock;
+    struct { int part, value; } in_q[IN_MAX];
+    int in_n;
 };
 
 static uint64_t now_ns(void)
@@ -174,6 +182,7 @@ sl_vm *sl_create(const sl_config *cfg)
 
     pthread_mutex_init(&vm->lock, NULL);
     pthread_mutex_init(&vm->log_lock, NULL);
+    pthread_mutex_init(&vm->in_lock, NULL);
     pthread_condattr_t ca;
     pthread_condattr_init(&ca);
     pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
@@ -203,6 +212,7 @@ void sl_destroy(sl_vm *vm)
     free(vm->soc);
     pthread_mutex_destroy(&vm->lock);
     pthread_mutex_destroy(&vm->log_lock);
+    pthread_mutex_destroy(&vm->in_lock);
     pthread_cond_destroy(&vm->vm_cv);
     pthread_cond_destroy(&vm->host_cv);
     free(vm);
@@ -212,10 +222,24 @@ void sl_destroy(sl_vm *vm)
 /* Requests executed on the VM thread                                     */
 /* ---------------------------------------------------------------------- */
 
+/* Lock held. Applies the queued board inputs, so whatever comes next sees them. */
+static void drain_inputs(sl_vm *vm)
+{
+    int n;
+    struct { int part, value; } q[IN_MAX];
+    pthread_mutex_lock(&vm->in_lock);
+    n = vm->in_n;
+    memcpy(q, vm->in_q, sizeof q[0] * (size_t)n);
+    vm->in_n = 0;
+    pthread_mutex_unlock(&vm->in_lock);
+    for (int i = 0; i < n; i++) board_input(vm->soc, q[i].part, q[i].value);
+}
+
 static void run_on_vm(sl_vm *vm, void (*fn)(sl_vm *, void *), void *arg)
 {
     pthread_mutex_lock(&vm->lock);
     if (!vm->running) {
+        drain_inputs(vm);
         fn(vm, arg);
         pthread_mutex_unlock(&vm->lock);
         return;
@@ -223,6 +247,7 @@ static void run_on_vm(sl_vm *vm, void (*fn)(sl_vm *, void *), void *arg)
     while (vm->request && vm->running)
         pthread_cond_wait(&vm->host_cv, &vm->lock);
     if (!vm->running) {
+        drain_inputs(vm);
         fn(vm, arg);
         pthread_mutex_unlock(&vm->lock);
         return;
@@ -235,6 +260,7 @@ static void run_on_vm(sl_vm *vm, void (*fn)(sl_vm *, void *), void *arg)
         pthread_cond_wait(&vm->host_cv, &vm->lock);
     if (vm->request_done_seq < seq) {
         vm->request = NULL;
+        drain_inputs(vm);
         fn(vm, arg);
     }
     pthread_mutex_unlock(&vm->lock);
@@ -243,6 +269,7 @@ static void run_on_vm(sl_vm *vm, void (*fn)(sl_vm *, void *), void *arg)
 static void serve_request(sl_vm *vm)
 {
     if (!vm->request) return;
+    drain_inputs(vm);
     vm->request->fn(vm, vm->request->arg);
     vm->request = NULL;
     vm->request_done_seq = vm->request_seq;
@@ -615,6 +642,7 @@ static uint64_t vt_ns(sl_vm *vm) { return soc_now_ps(vm->soc) / 1000u; }
 
 static void apply_requests(sl_vm *vm)
 {
+    drain_inputs(vm);
     int r = atomic_exchange(&vm->reset_req, 0);
     if (r) {
         struct sl_soc *s = vm->soc;
@@ -820,6 +848,21 @@ void sl_board_input(sl_vm *vm, int part, int value)
 {
     struct board_input_io io = { part, value };
     run_on_vm(vm, board_input_fn, &io);
+    atomic_store(&vm->input_new, 1);
+    wake_vm(vm);
+}
+
+void sl_board_input_async(sl_vm *vm, int part, int value)
+{
+    pthread_mutex_lock(&vm->in_lock);
+    int full = vm->in_n == IN_MAX;
+    if (!full) {
+        vm->in_q[vm->in_n].part = part;
+        vm->in_q[vm->in_n].value = value;
+        vm->in_n++;
+    }
+    pthread_mutex_unlock(&vm->in_lock);
+    if (full) { sl_board_input(vm, part, value); return; }   /* waits; the queue goes first */
     atomic_store(&vm->input_new, 1);
     wake_vm(vm);
 }

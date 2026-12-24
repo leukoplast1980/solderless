@@ -185,6 +185,9 @@ void sl_board_set(sl_vm *vm, const sl_attach *att, int n);
 /* User input: a switch part's pressed state (0/1), or a pot's wiper
  * position in per mille (0 = at GND, 1000 = at 3V3). */
 void sl_board_input(sl_vm *vm, int part, int value);
+/* The same without waiting for the batch the chip is running: applied by
+ * the VM thread before its next batch, and before any other request. */
+void sl_board_input_async(sl_vm *vm, int part, int value);
 
 /* A rotary encoder (its contacts: switches with these roles) turned by steps
  * detents, clockwise when positive: each detent is one full quadrature

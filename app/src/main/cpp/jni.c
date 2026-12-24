@@ -363,7 +363,7 @@ JNIEXPORT jint JNICALL FN(deviceGen)(JNIEnv *env, jclass cls, jlong h, jint part
 JNIEXPORT void JNICALL FN(boardInput)(JNIEnv *env, jclass cls, jlong h, jint part, jint value)
 {
     (void)env; (void)cls;
-    sl_board_input(VM(h), part, value);
+    sl_board_input_async(VM(h), part, value);
 }
 
 /* Layout: mv, flags, mode, duty, freq_mhz, pwm_duty (SL_PIN_SLOTS each),
