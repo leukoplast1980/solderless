@@ -133,7 +133,7 @@ static void set_psp(struct cm_cpu *c, uint32_t v)
 uint32_t cm_xpsr(const struct cm_cpu *c)
 {
     uint32_t it = c->it;
-    return (c->n << 31) | (c->z << 30) | (c->c << 29) | (c->v << 28) | (c->q << 27)
+    return (cm_flag_n(c) << 31) | (cm_flag_z(c) << 30) | (c->c << 29) | (c->v << 28) | (c->q << 27)
          | ((it & 3u) << 25) | (c->tbit << 24) | ((c->ge & 0xFu) << 16)
          | (((it >> 2) & 0x3Fu) << 10) | (c->ipsr & 0x1FFu);
 }
@@ -150,13 +150,13 @@ static int cond_pass(const struct cm_cpu *c, uint32_t cond)
 {
     int r;
     switch (cond >> 1) {
-    case 0: r = c->z; break;
+    case 0: r = c->zres == 0; break;
     case 1: r = c->c; break;
-    case 2: r = c->n; break;
+    case 2: r = c->nres >> 31; break;
     case 3: r = c->v; break;
-    case 4: r = c->c && !c->z; break;
-    case 5: r = c->n == c->v; break;
-    case 6: r = c->n == c->v && !c->z; break;
+    case 4: r = c->c && c->zres != 0; break;
+    case 5: r = (c->nres >> 31) == c->v; break;
+    case 6: r = (c->nres >> 31) == c->v && c->zres != 0; break;
     default: return 1;
     }
     return (cond & 1) ? !r : r;
@@ -170,10 +170,9 @@ static inline uint32_t add_with_carry(uint32_t x, uint32_t y, uint32_t cin,
                                       uint32_t *cout, uint32_t *vout)
 {
     uint64_t us = (uint64_t)x + y + cin;
-    int64_t ss = (int64_t)(int32_t)x + (int32_t)y + (int64_t)cin;
     uint32_t r = (uint32_t)us;
     *cout = (uint32_t)(us >> 32) & 1u;
-    *vout = (int64_t)(int32_t)r != ss;
+    *vout = ((x ^ r) & (y ^ r)) >> 31;      /* signed overflow: x and y alike, r not */
     return r;
 }
 
@@ -693,7 +692,7 @@ static void exception_return(struct cm_cpu *c, uint32_t exc_return)
         c->r[12] = w[4]; c->r[14] = w[5];
         c->r[15] = w[6] & ~1u;
         uint32_t psr = w[7];
-        c->n = psr >> 31; c->z = (psr >> 30) & 1u; c->c = (psr >> 29) & 1u;
+        cm_set_nz_bits(c, psr >> 31, (psr >> 30) & 1u); c->c = (psr >> 29) & 1u;
         c->v = (psr >> 28) & 1u; c->q = (psr >> 27) & 1u;
         c->ge = (psr >> 16) & 0xFu;
         c->it = ((psr >> 25) & 3u) | (((psr >> 10) & 0x3Fu) << 2);
@@ -1225,13 +1224,13 @@ static void bx_write_pc(struct cm_cpu *c, uint32_t addr)
         return;
     }
     c->tbit = addr & 1u;
+    if (!c->tbit) c->thumb_lost = 1;        /* the run loop's fast fetch assumes T */
     c->next_pc = addr & ~1u;
 }
 
 static inline void set_nz(struct cm_cpu *c, uint32_t r)
 {
-    c->n = r >> 31;
-    c->z = r == 0;
+    c->nres = c->zres = r;
 }
 
 /* Data loads and stores. They return 1 on success; on failure they raise
@@ -1822,7 +1821,7 @@ static void exec_msr(struct cm_cpu *c, uint32_t rn, uint32_t mask, uint32_t sysm
     if (sysm <= 3) {                               /* APSR variants */
         if (mask & 1u) c->ge = (v >> 16) & 15u;     /* APSR_g (DSP) */
         if (mask & 2u) {
-            c->n = v >> 31; c->z = (v >> 30) & 1u; c->c = (v >> 29) & 1u;
+            cm_set_nz_bits(c, v >> 31, (v >> 30) & 1u); c->c = (v >> 29) & 1u;
             c->v = (v >> 28) & 1u; c->q = (v >> 27) & 1u;
         }
         return;
@@ -2327,7 +2326,7 @@ static void fp_move32(struct cm_cpu *c, uint32_t hw1, uint32_t hw2, int cbit)
         fp_check(c);
         if (!l) c->fpscr = c->r[rt] & FPSCR_MASK;
         else if (rt == 15) {                       /* APSR_nzcv */
-            c->n = c->fpscr >> 31; c->z = (c->fpscr >> 30) & 1u;
+            cm_set_nz_bits(c, c->fpscr >> 31, (c->fpscr >> 30) & 1u);
             c->c = (c->fpscr >> 29) & 1u; c->v = (c->fpscr >> 28) & 1u;
         } else W(c, rt, c->fpscr);
         return;
@@ -2520,22 +2519,28 @@ uint32_t cm_run(struct cm_cpu *c, uint32_t max)
 {
     uint64_t start = c->cycles, end = c->cycles + max;
     c->stop_batch = 0;
-    /* The region instructions currently come from, for fast fetches */
+    /* The region instructions currently come from, for fast fetches. Set
+     * only while EPSR.T is 1; everything that can clear T (an exception
+     * entry or return, an interworking branch: thumb_lost) empties it. */
     const uint8_t *cmem = NULL;
     uint32_t cbase = 0, csize = 0;
+    /* In an IT block. ITSTATE is part of attn_post, so it can only become
+     * non-zero in an instruction that takes the slow path at the end of the
+     * loop, which sets this again. */
+    uint32_t it_live = c->it & 0xFu;
 
     while (c->cycles < end) {
         if (unlikely(c->attn_pre)) {
             if (c->check_irq) {
                 c->check_irq = 0;
-                if (try_take_pending(c)) { c->cycles++; continue; }
+                if (try_take_pending(c)) { c->cycles++; csize = 0; it_live = c->it & 0xFu; continue; }
             }
             if (c->lockup | c->sleeping | c->stop_batch) break;
         }
 
         uint32_t pc = c->r[15], hw1, hw2 = 0;
         uint32_t off = pc - cbase;
-        if (likely(off + 4u <= csize && c->tbit)) {
+        if (likely(off + 4u <= csize)) {
             uint32_t w;                            /* both halfwords; the host is little-endian */
             memcpy(&w, cmem + off, 4);
             hw1 = w & 0xFFFFu;
@@ -2563,11 +2568,13 @@ uint32_t cm_run(struct cm_cpu *c, uint32_t max)
             if (c->sync_exc) {
                 c->cycles++;
                 take_sync(c);
+                csize = 0;
+                it_live = c->it & 0xFu;
                 continue;
             }
         }
 
-        if (unlikely(c->it & 0xFu) && !cond_pass(c, (uint32_t)c->it >> 4)) {
+        if (unlikely(it_live) && !cond_pass(c, (uint32_t)c->it >> 4)) {
             /* condition failed: no effect */
         } else if (hw1 >= 0xE800u) {
             exec32(c, hw1, hw2);
@@ -2580,9 +2587,12 @@ uint32_t cm_run(struct cm_cpu *c, uint32_t max)
             c->r[15] = c->next_pc;
             continue;
         }
+        if (c->thumb_lost) { c->thumb_lost = 0; csize = 0; }
         if (c->sync_exc) {
             if (c->sync_exc == CM_EXC_SVCALL && in_it(c)) it_advance(c);
             take_sync(c);
+            csize = 0;
+            it_live = c->it & 0xFu;
             continue;
         }
         if (c->it) {
@@ -2593,7 +2603,9 @@ uint32_t cm_run(struct cm_cpu *c, uint32_t max)
         if (c->exc_ret_pending) {
             c->exc_ret_pending = 0;
             exception_return(c, c->exc_ret_value);
+            csize = 0;
         }
+        it_live = c->it & 0xFu;
     }
     cm_sync_counters(c);
     return (uint32_t)(c->cycles - start);

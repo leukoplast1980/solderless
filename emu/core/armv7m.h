@@ -73,7 +73,10 @@ struct cm_bus {
 
 struct cm_cpu {
     uint32_t r[16];             /* r[13] is the active stack pointer, r[15] the PC */
-    uint32_t n, z, c, v, q;     /* flags, each 0 or 1 */
+    /* N and Z as two words a flag-setting instruction just stores its result
+     * in: N is bit 31 of nres, Z is set while zres is 0 (cm_flag_n, cm_flag_z) */
+    uint32_t nres, zres;
+    uint32_t c, v, q;           /* flags, each 0 or 1 */
     uint32_t ge;                /* GE[3:0] */
     uint32_t tbit;              /* EPSR.T */
     uint32_t ipsr;              /* active exception number, 0 in Thread mode */
@@ -137,7 +140,7 @@ struct cm_cpu {
             uint8_t sync_exc;   /* synchronous exception raised by the instruction */
             uint8_t it;         /* ITSTATE */
             uint8_t exc_ret_pending;    /* it loaded EXC_RETURN into the PC */
-            uint8_t unused_;
+            uint8_t thumb_lost;         /* it cleared EPSR.T (an interworking branch to an even address) */
         };
         uint32_t attn_post;
     };
@@ -170,6 +173,11 @@ struct cm_cpu {
     void (*on_sysresetreq)(void *ctx);
     void (*on_itm)(void *ctx, int port, uint32_t value, int size);
 };
+
+static inline uint32_t cm_flag_n(const struct cm_cpu *c) { return c->nres >> 31; }
+static inline uint32_t cm_flag_z(const struct cm_cpu *c) { return c->zres == 0; }
+/* N and Z from flag bits (0 or 1), as an MSR or an exception return sets them */
+static inline void cm_set_nz_bits(struct cm_cpu *c, uint32_t n, uint32_t z) { c->nres = n << 31; c->zres = !z; }
 
 void cm_init(struct cm_cpu *c, struct cm_bus *bus, int num_irq, int prio_bits);
 
