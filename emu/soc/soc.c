@@ -17,6 +17,8 @@
 uint64_t soc_muldiv(uint64_t a, uint64_t b, uint64_t c)
 {
 #if defined(__SIZEOF_INT128__)
+    uint64_t p;
+    if (!__builtin_mul_overflow(a, b, &p)) return p / c;    /* the usual case: no 128-bit division */
     return (uint64_t)(((unsigned __int128)a * b) / c);
 #else
     /* 64x64 -> 128 multiply, then long division by c */
@@ -83,15 +85,34 @@ void soc_set_hclk(struct sl_soc *s, uint32_t hz)
 
 void soc_sched(struct sl_soc *s, int ev, uint64_t at_ps)
 {
+    uint64_t old = s->ev[ev];
     s->ev[ev] = at_ps;
+    if (at_ps <= s->ev_lb) { s->ev_lb = at_ps; s->ev_exact = 1; }
+    else if (old == s->ev_lb) s->ev_exact = 0;     /* the next event may be later now */
     s->cpu.stop_batch = 1;         /* the running batch may already be past it */
+}
+
+void soc_unsched(struct sl_soc *s, int ev)
+{
+    if (s->ev[ev] == s->ev_lb) s->ev_exact = 0;
+    s->ev[ev] = SL_NEVER;
+}
+
+/* The time of the next event: the one kept, or a look at all of them */
+static uint64_t next_event(struct sl_soc *s)
+{
+    if (s->ev_exact) return s->ev_lb;
+    uint64_t t = SL_NEVER;
+    for (int i = 0; i < EV_COUNT; i++)
+        if (s->ev[i] < t) t = s->ev[i];
+    s->ev_lb = t;
+    s->ev_exact = 1;
+    return t;
 }
 
 uint64_t soc_next_event_ps(struct sl_soc *s)
 {
-    uint64_t t = SL_NEVER;
-    for (int i = 0; i < EV_COUNT; i++)
-        if (s->ev[i] < t) t = s->ev[i];
+    uint64_t t = next_event(s);
     uint64_t st = cm_cycles_to_systick(&s->cpu);
     if (st != UINT64_MAX) {
         uint64_t ts = soc_now_ps(s) + soc_muldiv(st, SL_PS_PER_S, s->hclk);
@@ -131,11 +152,18 @@ void soc_process_events(struct sl_soc *s)
 {
     for (int guard = 0; guard < 1000; guard++) {
         uint64_t now = soc_now_ps(s);
+        if (s->ev_lb > now) return;         /* nothing due: no need to look */
+        /* The earliest event (the first of equals) and the one after it */
+        uint64_t t1 = SL_NEVER, t2 = SL_NEVER;
         int first = -1;
-        uint64_t t = SL_NEVER;
-        for (int i = 0; i < EV_COUNT; i++)
-            if (s->ev[i] <= now && s->ev[i] < t) { t = s->ev[i]; first = i; }
-        if (first < 0) return;
+        for (int i = 0; i < EV_COUNT; i++) {
+            uint64_t e = s->ev[i];
+            if (e < t1) { t2 = t1; t1 = e; first = i; }
+            else if (e < t2) t2 = e;
+        }
+        s->ev_exact = 1;
+        if (t1 > now) { s->ev_lb = t1; return; }
+        s->ev_lb = t2;
         s->ev[first] = SL_NEVER;
         dispatch_event(s, first);
         /* Something outside the CPU changed, so a loop that looked idle may
@@ -170,9 +198,7 @@ void soc_skip_to(struct sl_soc *s, uint64_t t_ps)
 uint32_t soc_run_batch(struct sl_soc *s, uint32_t max)
 {
     uint64_t limit = max;
-    uint64_t next = SL_NEVER;
-    for (int i = 0; i < EV_COUNT; i++)
-        if (s->ev[i] < next) next = s->ev[i];
+    uint64_t next = next_event(s);
     if (next != SL_NEVER) {
         uint64_t now = soc_now_ps(s);
         if (next <= now) { soc_process_events(s); return 0; }
@@ -202,6 +228,7 @@ static void periph_regs_reset(struct sl_soc *s, int pi)
     memset(s->regs[pi], 0, p->size / 4u * 4u + 4u);
     for (int i = 0; i < p->nregs; i++)
         if (p->regs[i].off < p->size) s->regs[pi][p->regs[i].off / 4u] = p->regs[i].reset;
+    s->pinmux_gen++;            /* a GPIO port's setup may be back at reset */
 }
 
 static int find_periph(const struct sl_soc *s, uint32_t a)
@@ -278,12 +305,8 @@ void soc_clock_gates_changed(struct sl_soc *s) { update_clock_gates(s); }
 /* Which model handles a peripheral. Worked out on its first access, so a
  * driver polling a status register no longer searches the tables of every
  * kind of peripheral at every read. */
-enum { PK_UNKNOWN, PK_PLAIN, PK_RCC, PK_PWR, PK_FLASH, PK_GPIO, PK_USART, PK_TIM, PK_ADC,
-       PK_DAC, PK_EXTI, PK_I2C, PK_SPI, PK_DBGMCU };
-
-static int periph_kind(struct sl_soc *s, int pi)
+static int __attribute__((noinline)) periph_kind_first(struct sl_soc *s, int pi)
 {
-    if (s->pkind[pi]) return s->pkind[pi];
     int k = PK_PLAIN, x;
     if (pi == s->pi_rcc) k = PK_RCC;
     else if (pi == s->pi_pwr) k = PK_PWR;
@@ -300,6 +323,15 @@ static int periph_kind(struct sl_soc *s, int pi)
     s->pkind[pi] = (uint8_t)k;
     return k;
 }
+
+/* Worked out at the first access, then kept */
+static inline int periph_kind(struct sl_soc *s, int pi)
+{
+    int k = s->pkind[pi];
+    return k ? k : periph_kind_first(s, pi);
+}
+
+int soc_periph_kind(struct sl_soc *s, int pi) { return pi < 0 || pi >= s->np ? PK_UNKNOWN : periph_kind(s, pi); }
 
 static uint32_t periph_read(struct sl_soc *s, int pi, uint32_t off, int effects)
 {
@@ -625,6 +657,8 @@ void soc_init(struct sl_soc *s)
 void soc_reset(struct sl_soc *s, int power_on)
 {
     for (int i = 0; i < EV_COUNT; i++) s->ev[i] = SL_NEVER;
+    s->ev_lb = SL_NEVER;
+    s->ev_exact = 1;
     if (power_on) memset(s->sram, 0, sizeof s->sram);
     uint32_t bdcr = s->regs[s->pi_rcc][0x90 / 4];   /* backup domain survives a system reset */
     for (int i = 0; i < s->np; i++) periph_regs_reset(s, i);

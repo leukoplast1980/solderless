@@ -90,6 +90,7 @@ struct sl_adc {
     uint64_t t_next;            /* start of the conversion in progress */
     uint64_t reg_on_at, cal_until, rdy_at;
     uint32_t dr;
+    int8_t ch_port[19], ch_pin[19];     /* the pin of each channel, port -1 for none */
 };
 
 struct sl_i2c {
@@ -115,6 +116,10 @@ struct sl_spi {
     uint32_t flags;             /* MODF, OVR */
     int modf_seen, ovr_dr_read; /* the clearing sequences */
     int mosi_level;
+    int pin[4];                 /* SCK, MOSI, MISO, NSS: the pin each is on, -1 none, */
+    uint16_t mosi_pins[SL_NUM_PORTS];   /* every pin MOSI (or I2S_SD) drives, */
+    uint32_t pins_gen;          /* as of this pinmux_gen */
+    int pins_valid;
 };
 
 struct sl_idle {
@@ -164,6 +169,7 @@ struct sl_soc {
     int pi_exti, pi_dac1, pi_adc_common;
     int8_t port_of[96];         /* GPIO port of a peripheral index, or -1 */
     uint8_t pkind[96];          /* which model handles a peripheral index (soc.c), 0 until first used */
+    uint32_t pinmux_gen;        /* changes whenever a pin's mode, output type or alternate function may have */
     int8_t pidx[96];            /* and which instance of it: port, USART, timer ... */
     int last_pi;                /* the peripheral the last MMIO access went to */
     /* The alternate-function table (sl_g431_af) by port, pin and AF number; -1 for none */
@@ -176,6 +182,8 @@ struct sl_soc {
     uint64_t t_ps, t_cyc, t_rem;
     uint32_t hclk;
     uint64_t ev[EV_COUNT];
+    uint64_t ev_lb;             /* no event is due before this; */
+    int ev_exact;               /* and it is the next event's time */
 
     /* Clocks (Hz) */
     uint32_t sysclk, pclk1, pclk2, pllr, pllq, pllp;
@@ -245,6 +253,7 @@ void soc_reset(struct sl_soc *s, int power_on);
 uint64_t soc_now_ps(const struct sl_soc *s);
 void soc_time_commit(struct sl_soc *s);
 void soc_sched(struct sl_soc *s, int ev, uint64_t at_ps);
+void soc_unsched(struct sl_soc *s, int ev);     /* cancels it, without ending the batch */
 uint64_t soc_next_event_ps(struct sl_soc *s);
 void soc_skip_to(struct sl_soc *s, uint64_t t_ps);
 void soc_process_events(struct sl_soc *s);
@@ -357,5 +366,10 @@ enum {
     LOG_SPI_PINS, LOG_SPI_MODF, LOG_SPI_OVR, LOG_SPI_MODE, LOG_SPI_SPEED, LOG_SPI_ORDER, LOG_SPI_MISO,
     LOG_PART = 40,      /* + part kind * 8 + the part's message code */
 };
+
+/* Which model handles a peripheral (soc_periph_kind) */
+enum { PK_UNKNOWN, PK_PLAIN, PK_RCC, PK_PWR, PK_FLASH, PK_GPIO, PK_USART, PK_TIM, PK_ADC,
+       PK_DAC, PK_EXTI, PK_I2C, PK_SPI, PK_DBGMCU };
+int soc_periph_kind(struct sl_soc *s, int pi);
 
 #endif

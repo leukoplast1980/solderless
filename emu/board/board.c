@@ -87,8 +87,9 @@ static void chip_driver(struct sl_soc *s, int slot, struct drivers *d, struct sl
         int af = gpio_pin_af(s, port, bit);
         const struct sl_af_info *e = af >= 0 ? af_entry(s, port, bit, af) : 0;
         if (!e || e->periph < 0 || !s->clk_on[e->periph]) return;
-        const char *kind = sl_g431_periph[e->periph].kind;
-        if (!strcmp(kind, "timer") && e->signal[0] == 'C' && e->signal[1] == 'H') {
+        int kind = soc_periph_kind(s, e->periph);
+        const char *sig = e->signal;
+        if (kind == PK_TIM && sig[0] == 'C' && sig[1] == 'H') {
             struct sl_tim_out o;
             int ch = e->signal[2] - '0', neg = e->signal[3] == 'N';
             int k = tim_output(s, e->periph, ch, neg, &o);
@@ -102,14 +103,14 @@ static void chip_driver(struct sl_soc *s, int slot, struct drivers *d, struct sl
                 add(d, G_CHIP, o.level ? SL_VDD_MV : 0);
             }
             p->chip_drives = 1;
-        } else if (!strcmp(kind, "usart") && !strcmp(e->signal, "TX")) {
+        } else if (kind == PK_USART && sig[0] == 'T' && sig[1] == 'X' && !sig[2]) {
             add(d, G_CHIP, SL_VDD_MV);                    /* idle line; bytes go to the terminal directly */
             p->chip_drives = 1;
-        } else if (!strcmp(kind, "i2c") && (!strcmp(e->signal, "SCL") || !strcmp(e->signal, "SDA"))) {
+        } else if (kind == PK_I2C && sig[0] == 'S' && ((sig[1] == 'C' && sig[2] == 'L') || (sig[1] == 'D' && sig[2] == 'A')) && !sig[3]) {
             /* Open drain: an idle I2C line is released, the pull-ups hold it high; the
              * bytes go to the parts directly. Push-pull drives it high. */
             if (!od) { add(d, G_CHIP, SL_VDD_MV); p->chip_drives = 1; }
-        } else if (!strcmp(kind, "spi")) {
+        } else if (kind == PK_SPI) {
             /* SCK idles at CPOL, MOSI keeps its last bit, NSS with SSOE; the
              * frames go to the parts directly */
             int lv;
@@ -335,7 +336,7 @@ static void resolve(struct sl_soc *s, int slot, int edges)
         /* Input capture: a pin in alternate-function mode routed to a timer channel */
         int af = gpio_pin_af(s, port, bit);
         const struct sl_af_info *e = af >= 0 ? af_entry(s, port, bit, af) : 0;
-        if (e && e->periph >= 0 && !strcmp(sl_g431_periph[e->periph].kind, "timer")
+        if (e && e->periph >= 0 && soc_periph_kind(s, e->periph) == PK_TIM
             && e->signal[0] == 'C' && e->signal[1] == 'H' && e->signal[3] != 'N')
             tim_input_edge(s, e->periph, e->signal[2] - '0', p->level);
     }
@@ -356,6 +357,30 @@ void board_af_outputs_changed(struct sl_soc *s)
             if (((moder >> (2 * b)) & 3u) >= 2u) pins |= 1u << b;
         board_port_changed(s, port, pins);
     }
+}
+
+/* Which pins each peripheral drives in alternate-function mode: worked out
+ * again only when the pin setup may have changed (pinmux_gen) */
+static void af_pins_update(struct sl_soc *s)
+{
+    if (B->af_valid && B->af_gen == s->pinmux_gen) return;
+    memset(B->af_pins, 0, sizeof B->af_pins);
+    for (int port = 0; port < SL_NUM_PORTS; port++)
+        for (int bit = 0; bit < 16; bit++) {
+            int af = gpio_pin_af(s, port, bit);
+            const struct sl_af_info *e = af >= 0 ? af_entry(s, port, bit, af) : 0;
+            if (e && e->periph >= 0 && e->periph < 96) B->af_pins[e->periph][port] |= (uint16_t)(1u << bit);
+        }
+    B->af_gen = s->pinmux_gen;
+    B->af_valid = 1;
+}
+
+void board_periph_outputs_changed(struct sl_soc *s, int pi)
+{
+    if (pi < 0 || pi >= 96) { board_af_outputs_changed(s); return; }
+    af_pins_update(s);
+    for (int port = 0; port < SL_NUM_PORTS; port++)
+        if (B->af_pins[pi][port]) board_port_changed(s, port, B->af_pins[pi][port]);
 }
 
 static void resolve_all(struct sl_soc *s, int edges)

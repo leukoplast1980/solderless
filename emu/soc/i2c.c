@@ -117,7 +117,7 @@ void i2c_reset(struct sl_soc *s, int i)
     c->count = c->nbytes = 0;
     c->stop_req = 0;
     c->scl = c->sda = -1;
-    s->ev[EV_I2C0 + i] = SL_NEVER;
+    soc_unsched(s, EV_I2C0 + i);
     update_irq(s, i);
 }
 
