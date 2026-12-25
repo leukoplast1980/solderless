@@ -63,7 +63,7 @@ void t_set_state(void *p, const uint32_t *regs)
     for (int i = 0; i < 16; i++) c->r[i] = regs[i];
     c->r[13] &= ~3u;
     uint32_t x = regs[16];
-    c->n = x >> 31; c->z = (x >> 30) & 1; c->c = (x >> 29) & 1; c->v = (x >> 28) & 1;
+    cm_set_nz_bits(c, x >> 31, (x >> 30) & 1); c->c = (x >> 29) & 1; c->v = (x >> 28) & 1;
     c->q = (x >> 27) & 1; c->ge = (x >> 16) & 15; c->tbit = 1;
     c->it = 0; c->ipsr = 0; c->control = 0; c->primask = 0;
     c->sleeping = 0; c->lockup = 0;
