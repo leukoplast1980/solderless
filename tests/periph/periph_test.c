@@ -68,14 +68,14 @@ static char request(const char *req)
         return 'k';
     }
     if (!strcmp(what, "press") || !strcmp(what, "release")) {
-        sl_board_input(vm, atoi(pin), what[0] == 'p');
+        sl_board_input_async(vm, atoi(pin), what[0] == 'p');   /* as the app does */
         return 'k';
     }
     if (!strcmp(what, "pot")) {
         sl_attach a = { 0 };
         a.part = 3; a.kind = SL_ATT_POT; a.pin = pin_of(pin); a.r_ohm = 10000;
         put_part(a);
-        sl_board_input(vm, 3, atoi(arg));
+        sl_board_input_async(vm, 3, atoi(arg));
         return 'k';
     }
     printf("  unknown request: %s\n", req);

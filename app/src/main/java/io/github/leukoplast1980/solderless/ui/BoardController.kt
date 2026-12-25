@@ -79,6 +79,11 @@ class BoardController(
     /** A matrix or colour display close up: its part and what updates the sheet */
     private var panelCloseUp: Pair<Int, (ByteArray, String) -> Unit>? = null
     private val deviceText = HashMap<Int, String>()
+    /** The board state last drawn (its time aside), and whether what the parts show changed since:
+     * the board is drawn again only when one of them did */
+    private val drawnRaw = IntArray(BoardState.SIZE)
+    private var devicesChanged = false
+    private var drawnVisible = false
     /** The close-up open now: part id, its screen and its rows of state */
     private var closeUp: Triple<Int, OledView, LinearLayout>? = null
     /** The flash sheet while it is open: its part and what updates it from the state text */
@@ -150,22 +155,53 @@ class BoardController(
     /** [bottomInset]: the height of the bar along the bottom of the shown tab (the
      * Console's input line, the Editor's buttons), which the card and the pot's
      * slider stay above. */
-    fun refresh(boardVisible: Boolean, overlayAllowed: Boolean, bottomInset: Int = 0) {
+    /** [devices]: read the parts' displays and readings too (the timer does; a refresh for a
+     * board change the reader saw does not) */
+    fun refresh(boardVisible: Boolean, overlayAllowed: Boolean, bottomInset: Int = 0, devices: Boolean = true) {
         val anyPinned = vm.board.parts.any { it.pinnedOverTabs }
         pinned.visibility = if (!boardVisible && overlayAllowed && anyPinned) View.VISIBLE else View.GONE
         this.bottomInset = bottomInset
         showPotStrip()
         if (view.board !== vm.board) { view.board = vm.board; rebuildPinned() }
+        vm.reader.boardVisible = boardVisible || pinned.visibility == View.VISIBLE
         if (!boardVisible && pinned.visibility != View.VISIBLE) return
-        vm.readBoard(state)
-        readDevices(boardVisible)
+        // The reader's (read in the last 100 ms), else read now
+        if (!vm.reader.recentBoard(state)) vm.readBoard(state)
+        if (devices) readDevices(boardVisible)
         if (boardVisible) {
             view.state = state
-            view.invalidate()
+            if (stateChanged() || devicesChanged || !drawnVisible) view.invalidate()
+            devicesChanged = false
             val n = warnings()
             warn.visibility = if (n > 0) View.VISIBLE else View.GONE
             warn.setTextIfChanged(activity.getString(R.string.board_warnings, n))
         } else updatePinned()
+        drawnVisible = boardVisible
+    }
+
+    /** The board state differs from the one last drawn (the time read aside) */
+    private fun stateChanged(): Boolean {
+        val raw = state.raw
+        var changed = false
+        for (i in 0 until BoardState.SIZE - 2) if (raw[i] != drawnRaw[i]) { changed = true; break }
+        if (changed) System.arraycopy(raw, 0, drawnRaw, 0, BoardState.SIZE)
+        return changed
+    }
+
+    /** Copies [n] bytes of [from] into [to]; true if that changed [to] */
+    private fun copyChanged(from: ByteArray, to: ByteArray, n: Int): Boolean {
+        var i = 0
+        while (i < n && from[i] == to[i]) i++
+        if (i == n) return false
+        System.arraycopy(from, i, to, i, n - i)
+        return true
+    }
+
+    /** Keeps a part's text; true if it changed */
+    private fun keepText(id: Int, text: String): Boolean {
+        if (deviceText[id] == text) return false
+        deviceText[id] = text
+        return true
     }
 
     /** Pixels and state of the displays on the board, for the board, the card and the close-up.
@@ -174,8 +210,8 @@ class BoardController(
         val parts = if (boardVisible) vm.board.parts else vm.board.parts.filter { it.pinnedOverTabs }
         for (p in parts.filter { it.type == PartType.FLASH }) {
             val text = vm.readDevice(p.id, oledBuf) ?: continue
-            deviceText[p.id] = text
-            if (BUSY.containsMatchIn(text)) view.deviceBusy += p.id else view.deviceBusy -= p.id
+            if (keepText(p.id, text)) devicesChanged = true
+            if (if (BUSY.containsMatchIn(text)) view.deviceBusy.add(p.id) else view.deviceBusy.remove(p.id)) devicesChanged = true
             flashSheet?.let { (id, update) -> if (id == p.id) update(text) }
         }
         // what each encoder's timer counts, when it is in encoder mode
@@ -191,12 +227,13 @@ class BoardController(
                 val on = sms in 1..3 && (v[3 * k + 2] and 1) != 0
                 val timer = (p.pins[0].function as PinFunction.Timer).timer
                 val cnt = if (timer == "TIM2") v[3 * k + 1].toLong() else (v[3 * k + 1] and 0xFFFF).toShort().toLong()
-                if (on) view.encoderCounts[p.id] = cnt else view.encoderCounts.remove(p.id)
+                if (on) { if (view.encoderCounts.put(p.id, cnt) != cnt) devicesChanged = true }
+                else if (view.encoderCounts.remove(p.id) != null) devicesChanged = true
             }
         }
         for (p in parts.filter { it.type == PartType.BARO || it.type == PartType.CO2 }) {
             val text = vm.readDevice(p.id, oledBuf) ?: continue
-            deviceText[p.id] = text
+            if (keepText(p.id, text)) devicesChanged = true
             text.lines().firstOrNull { it.startsWith("Reading\t") }?.let { r ->
                 view.deviceReadings[p.id] = r.substringAfter('\t').split(" · ").let { parts ->
                     if (p.type == PartType.CO2) listOf(parts[0], parts.drop(1).joinToString(" · ")) else parts }
@@ -207,19 +244,19 @@ class BoardController(
             val text = vm.readDevice(p.id, panelBuf) ?: continue
             val n = if (p.type == PartType.MATRIX) 64 * p.matrixChips else 240 * p.tftRows * 2
             // the part's own array, refilled: a new one every refresh was up to 150 KB of garbage 20 times a second
-            val px = view.devicePixels[p.id]?.takeIf { it.size == n } ?: ByteArray(n).also { view.devicePixels[p.id] = it }
-            System.arraycopy(panelBuf, 0, px, 0, n)
-            deviceText[p.id] = text
+            val px = view.devicePixels[p.id]?.takeIf { it.size == n } ?: ByteArray(n).also { view.devicePixels[p.id] = it; devicesChanged = true }
+            if (copyChanged(panelBuf, px, n)) devicesChanged = true
+            if (keepText(p.id, text)) devicesChanged = true
             when (val v = pinnedViews[p.id]) { is MatrixView -> v.show(px); is TftView -> v.show(px) }
             panelCloseUp?.let { (id, update) -> if (id == p.id) update(px, text) }
         }
         for (p in parts.filter { it.type == PartType.OLED }) {
             val text = vm.readDevice(p.id, oledBuf) ?: continue
             val contrast = CONTRAST.find(text)?.groupValues?.get(1)?.toInt(16) ?: 0x7F
-            val px = view.devicePixels[p.id]?.takeIf { it.size == oledBuf.size } ?: ByteArray(oledBuf.size).also { view.devicePixels[p.id] = it }
-            System.arraycopy(oledBuf, 0, px, 0, oledBuf.size)
-            view.deviceContrast[p.id] = contrast
-            deviceText[p.id] = text
+            val px = view.devicePixels[p.id]?.takeIf { it.size == oledBuf.size } ?: ByteArray(oledBuf.size).also { view.devicePixels[p.id] = it; devicesChanged = true }
+            if (copyChanged(oledBuf, px, oledBuf.size)) devicesChanged = true
+            if (view.deviceContrast.put(p.id, contrast) != contrast) devicesChanged = true
+            if (keepText(p.id, text)) devicesChanged = true
             (pinnedViews[p.id] as? OledView)?.show(oledBuf, contrast)
             closeUp?.let { (id, screen, rows) ->
                 if (id == p.id) { screen.show(oledBuf, contrast); fillState(rows, text) }

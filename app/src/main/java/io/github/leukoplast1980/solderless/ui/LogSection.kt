@@ -17,6 +17,7 @@ import io.github.leukoplast1980.solderless.chip.FieldText
 import io.github.leukoplast1980.solderless.chip.RegisterMap
 import io.github.leukoplast1980.solderless.ui.LogListView.Row
 import io.github.leukoplast1980.solderless.vm.VmHost
+import java.util.IdentityHashMap
 import java.util.Locale
 
 class LogSection(
@@ -36,6 +37,12 @@ class LogSection(
 
     private var shownGeneration = -1L
     private var actions: List<(() -> Unit)?> = emptyList()
+
+    /** The row made for an entry, kept until the entry changes ([folds]) or what names it does */
+    private class Made(val folds: Long, val row: Row, val action: (() -> Unit)?)
+    private var made = IdentityHashMap<AccessLog.Entry, Made>()
+    /** The register names, Forth words and project the rows in [made] were made with */
+    private var madeFor = emptyList<Any?>()
     private lateinit var periphChip: Chip
 
     init {
@@ -102,6 +109,28 @@ class LogSection(
             add(Row.Note(activity.getString(R.string.log_reading), false), null)
         } else {
             if (log.lost > 0) add(Row.Note(plural(R.plurals.log_lost, log.lost), false), null)
+            // Rows from the last time for entries that did not change; all new when the
+            // register names or the Forth words (for "where") are new
+            val key = listOf<Any?>(map, vm.dictionary, vm.project)
+            val old = if (key.size == madeFor.size && key.indices.all { key[it] === madeFor[it] }) made else IdentityHashMap()
+            val keep = IdentityHashMap<AccessLog.Entry, Made>()
+            fun make(e: AccessLog.Entry): Made {
+                val m = old[e]
+                if (m != null && (e !is AccessLog.Write || m.folds == e.folds)) return m.also { keep[e] = it }
+                val n = when (e) {
+                    is AccessLog.Write -> {
+                        val pr = map.at(e.addr)
+                        val name = pr?.let { "${it.first.name}_${it.second.name}" } ?: FieldText.word(e.addr)
+                        Made(e.folds, Row.Write(time(if (e.count > 1) e.lastNs else e.timeNs), where(vm, e), e.debug,
+                            if (e.count > 1) "×${e.count}" else "", name, changes(pr, e))) {
+                            if (pr != null) openRegister(name)
+                        }
+                    }
+                    is AccessLog.Message -> Made(0, Row.Check(time(e.timeNs), e.text), null)
+                }
+                keep[e] = n
+                return n
+            }
             var hidden = 0L
             var shown = 0
             for (i in log.size - 1 downTo 0) {
@@ -115,20 +144,20 @@ class LogSection(
                             hidden += e.count
                             continue
                         }
-                        val name = pr?.let { "${it.first.name}_${it.second.name}" } ?: FieldText.word(e.addr)
-                        add(Row.Write(time(if (e.count > 1) e.lastNs else e.timeNs), where(vm, e), e.debug,
-                            if (e.count > 1) "×${e.count}" else "", name, changes(pr, e))) {
-                            if (pr != null) openRegister(name)
-                        }
+                        val m = make(e)
+                        add(m.row, m.action)
                         shown++
                     }
                     is AccessLog.Message -> {
                         if (kind == Kind.WRITES || periph != null && !e.text.contains(periph!!)) continue
-                        add(Row.Check(time(e.timeNs), e.text), null)
+                        val m = make(e)
+                        add(m.row, m.action)
                         shown++
                     }
                 }
             }
+            made = keep
+            madeFor = key
             if (hidden > 0) add(Row.Note(plural(R.plurals.log_console_hidden, hidden), true)) {
                 showConsole = true
                 rebuild()

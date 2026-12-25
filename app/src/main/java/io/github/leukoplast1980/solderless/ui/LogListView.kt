@@ -12,6 +12,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.text.Layout
 import android.text.StaticLayout
+import android.text.TextUtils
 import android.util.AttributeSet
 import androidx.core.graphics.withTranslation
 import io.github.leukoplast1980.solderless.R
@@ -22,7 +23,15 @@ class LogListView(context: Context, attrs: AttributeSet? = null) : RowsView(cont
     sealed class Row {
         /** A write: [lines] are (change, meaning) */
         class Write(val time: String, val where: String, val mine: Boolean, val count: String, val register: String,
-                    val lines: List<Pair<String, String>>) : Row()
+                    val lines: List<Pair<String, String>>) : Row() {
+            /** Laid out for this width: where the count and each meaning start, and the meanings
+             * cut to fit (null: no room). A row is kept while its entry does not change, so its
+             * text is measured once, not at every frame. */
+            internal var fitWidth = -1f
+            internal var countX = 0f
+            internal var meaningX = FloatArray(0)
+            internal var meanings: Array<CharSequence?> = emptyArray()
+        }
         class Check(val time: String, val text: String) : Row()
         class Note(val text: String, val tappable: Boolean) : Row()
     }
@@ -74,6 +83,21 @@ class LogListView(context: Context, attrs: AttributeSet? = null) : RowsView(cont
 
     override fun tappable(i: Int) = rows[i].let { it is Row.Write || (it is Row.Note && it.tappable) }
 
+    /** Measures a write's row for width [w] (as drawFitted would cut its meanings) */
+    private fun fit(r: Row.Write, w: Float, x: Float, pad: Float) {
+        r.countX = x + wherePaint.measureText(r.where) + dp(8f)
+        val n = r.lines.size
+        val mx = FloatArray(n)
+        r.meanings = Array(n) { k ->
+            val (change, meaning) = r.lines[k]
+            mx[k] = x + changePaint.measureText(change) + dp(8f)
+            if (meaning.isEmpty() || w - pad - mx[k] < dp(24f)) null
+            else TextUtils.ellipsize(meaning, sans, w - pad - mx[k], TextUtils.TruncateAt.END)
+        }
+        r.meaningX = mx
+        r.fitWidth = w
+    }
+
     override fun drawRow(c: Canvas, i: Int, top: Float, bottom: Float) {
         val w = width.toFloat()
         val pad = dp(12f)
@@ -85,23 +109,23 @@ class LogListView(context: Context, attrs: AttributeSet? = null) : RowsView(cont
                 var mid = top + dp(6f) + line / 2
                 timePaint.color = dimText
                 c.drawText(r.time, pad, baseline(timePaint, mid), timePaint)
+                if (r.fitWidth != w) fit(r, w, x, pad)
                 wherePaint.color = if (r.mine) mineColor else wordColor
                 c.drawText(r.where, x, baseline(wherePaint, mid), wherePaint)
                 if (r.count.isNotEmpty()) {
                     sans.color = label
-                    c.drawText(r.count, x + wherePaint.measureText(r.where) + dp(8f), baseline(sans, mid), sans)
+                    c.drawText(r.count, r.countX, baseline(sans, mid), sans)
                 }
                 mid += line
                 regPaint.color = text
                 c.drawText(r.register, x, baseline(regPaint, mid), regPaint)
-                for ((change, meaning) in r.lines) {
+                for (k in r.lines.indices) {
                     mid += line
                     changePaint.color = changedColor
-                    c.drawText(change, x, baseline(changePaint, mid), changePaint)
-                    if (meaning.isNotEmpty()) {
-                        sans.color = label
-                        drawFitted(c, meaning, x + changePaint.measureText(change) + dp(8f), w - pad, mid, sans)
-                    }
+                    c.drawText(r.lines[k].first, x, baseline(changePaint, mid), changePaint)
+                    val m = r.meanings[k] ?: continue
+                    sans.color = label
+                    c.drawText(m, 0, m.length, r.meaningX[k], baseline(sans, mid), sans)
                 }
             }
             is Row.Check -> {

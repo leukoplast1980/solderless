@@ -91,11 +91,23 @@ class ChipController(private val activity: Activity, private val vm: VmHost) {
         pinsView.visibility = if (s == Section.PINS) View.VISIBLE else View.GONE
         clocksView.visibility = if (s == Section.CLOCKS) View.VISIBLE else View.GONE
         copyButton.visibility = if (s == Section.CORE) View.VISIBLE else View.GONE
+        if (s != Section.REGISTERS) registers.hidden()
         refresh()
     }
 
+    /** What the reader saw change (ChipReader.onChipChange): only the sections that show it */
+    fun refreshLive() {
+        when (section) {
+            Section.REGISTERS -> registers.refresh()
+            Section.LOG -> log.refresh()
+            else -> {}
+        }
+    }
+
     fun refresh() {
-        val s = vm.snapshot()
+        // The reader's (read in the last 200 ms) while running; paused, the chip is idle and
+        // a read is quick, and shows a Step at once
+        val s = (if (vm.isUserPaused) null else vm.reader.recentSnapshot()) ?: vm.snapshot()
         runState.setTextIfChanged(runText(s))
         when (section) {
             Section.CORE -> core.refresh(s)
